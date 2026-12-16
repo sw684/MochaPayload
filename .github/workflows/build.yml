@@ -16,7 +16,7 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Build
         run: |
@@ -31,7 +31,7 @@ jobs:
           cp 00_mocha.rpx "sd/wiiu/environments/aroma/modules/setup/"
           (cd sd && zip -r "../MochaPayload-USBLoader-${VERSION}.zip" wiiu)
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: MochaPayload-USBLoader
           path: |
