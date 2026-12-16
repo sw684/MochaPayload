@@ -1,5 +1,14 @@
 # MochaPayload for WiiU USB Loader
 
+> [!WARNING]
+> **Proof of concept.** The WiiU USB Loader changes in this fork are experimental and provided **as-is, without
+> warranty of any kind**, express or implied (see the [LICENSE](LICENSE)). Use them at your own risk, and keep
+> backups of your saves.
+>
+> **AI disclosure:** the WiiU USB Loader changes in this fork were written by an AI (Anthropic's Claude), under the
+> direction of and tested by [@sw684](https://github.com/sw684). The original MochaPayload code is by its authors
+> (see Credits below).
+
 A fork of [wiiu-env/MochaPayload](https://github.com/wiiu-env/MochaPayload) with the IOS changes needed by
 [WiiU USB Loader](https://github.com/sw684/WiiU-USB-Loader), which runs Wii U games from a FAT32 USB drive on Aroma.
 Everything stock Mocha does still works; the changes only take effect when the WiiU USB Loader app asks for them.
