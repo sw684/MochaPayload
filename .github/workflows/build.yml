@@ -1,0 +1,52 @@
+name: Build and release
+
+# Every push and pull request is built and the result kept as a workflow artifact.
+# Pushing a tag like v1.2.3 also publishes a GitHub release with the SD card zip.
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: |
+          docker build . -t builder
+          docker run --rm -v "${PWD}":/project builder make
+
+      - name: Package for the SD card
+        run: |
+          VERSION="${GITHUB_REF_NAME//\//-}"
+          echo "ZIP=MochaPayload-USBLoader-${VERSION}.zip" >> "$GITHUB_ENV"
+          mkdir -p "sd/wiiu/environments/aroma/modules/setup"
+          cp 00_mocha.rpx "sd/wiiu/environments/aroma/modules/setup/"
+          (cd sd && zip -r "../MochaPayload-USBLoader-${VERSION}.zip" wiiu)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MochaPayload-USBLoader
+          path: |
+            ${{ env.ZIP }}
+            00_mocha.rpx
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: MochaPayload for WiiU USB Loader ${{ github.ref_name }}
+          generate_release_notes: true
+          body: |
+            **Install:** unzip to the root of the SD card (replaces `sd:/wiiu/environments/aroma/modules/setup/00_mocha.rpx`), then power the console off and on. The Aroma Updater puts stock Mocha back; copy it again afterwards.
+            See the [WiiU USB Loader README](https://github.com/sw684/WiiU-USB-Loader#installation) for the full setup.
+          files: |
+            ${{ env.ZIP }}
+            00_mocha.rpx

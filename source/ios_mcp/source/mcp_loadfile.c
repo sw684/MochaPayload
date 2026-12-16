@@ -64,7 +64,31 @@ typedef enum {
     REPLACEMENT_TYPE_HOMEBREW_RPL                         = 2,
     REPLACEMENT_TYPE_BY_PATH                              = 3,
     REPLACEMENT_TYPE_UNTIL_MEM_HOOK_COMPLETED_BUT_BY_PATH = 4,
+    // WiiU USB Loader: serve the host's main RPX (safe.rpx) and every process .rpl from a game's code dir on the SD card.
+    // replacementPath = code dir relative to SD root, replaceName = the game's .rpx file name.
+    REPLACEMENT_TYPE_USBLDR_GAME_CODE_DIR = 5,
 } ReplacementType;
+
+// WiiU USB Loader IPC command (ioctl 100). Payload after the command word: USBLDRCodeDirInfo.
+#define IPC_CUSTOM_USBLDR_SET_CODE_DIR 0xE0
+typedef struct __attribute((packed)) {
+    char codeDir[256]; // relative to SD root, e.g. "wiiu/usbloader/cache/AKBE01/code"
+    char rpxName[64];  // e.g. "Kinopio.rpx"
+} USBLDRCodeDirInfo;
+
+// Optional, right after USBLDRCodeDirInfo: the game's own cos.xml memory values. Without them the host gets the
+// homebrew boost (32 MiB codegen, 64 MiB code), which left Donkey Kong and Mario Kart 8 short of memory (phase 5).
+#define USBLDR_COS_MAGIC 0x434F5331 // "COS1"
+typedef struct __attribute((packed)) {
+    uint32_t magic;
+    uint32_t max_size, avail_size, codegen_size, codegen_core, max_codesize, overlay_arena;
+    uint32_t num_workarea_heap_blocks, num_codearea_heap_blocks;
+    uint32_t default_stack_size[3], default_redzone_size[3], exception_stack_size[3];
+    uint32_t sdk_version; // from the game's app.xml: coreinit picks per-SDK behaviour (e.g. thread blocking at exit) from it
+} USBLDRCosValues;
+
+static USBLDRCosValues gUsbldrCos;
+static bool gUsbldrCosValid = false;
 
 typedef enum {
     REPLACEMENT_LIFETIME_INVALID                = 0,
@@ -300,6 +324,15 @@ const RPXFileReplacements *GetCurrentRPXReplacementEx(MCPLoadFileRequest *reques
                     // printf("No :(!\n");
                 }
                 break;
+            case REPLACEMENT_TYPE_USBLDR_GAME_CODE_DIR:
+                // Main RPX: the host's safe.rpx becomes the game's .rpx.
+                // Libraries: only once the loader falls back to the process's own code dir (system .rpl files like
+                // coreinit.rpl are found earlier as LOAD_FILE_CAFE_OS and never get here).
+                if (isCurrentHomebrewWrapperReplacement(request) ||
+                    (sReplacedLastRPX && request->type == LOAD_FILE_PROCESS_CODE && EndsWith(request->name, ".rpl"))) {
+                    valid = true;
+                }
+                break;
             case REPLACEMENT_TYPE_INVALID:
                 DEBUG_FUNCTION_LINE("REPLACEMENT_TYPE_INVALID\n");
                 break;
@@ -353,6 +386,15 @@ int DoReplacementByStruct(ipcmessage *msg, MCPLoadFileRequest *request, const RP
     char _rpxpath[256] = {};
 
     LoadTargetDevice target = MOCHA_LOAD_TARGET_DEVICE_NONE;
+    if (curReplacement->type == REPLACEMENT_TYPE_USBLDR_GAME_CODE_DIR) {
+        const char *file = isCurrentHomebrewWrapperReplacement(request) ? curReplacement->replaceName : request->name;
+        snprintf(_rpxpath, sizeof(_rpxpath) - 1, "%s/%s", curReplacement->replacementPath, file);
+        if (request->pos == 0) {
+            DEBUG_FUNCTION_LINE("[usbloadiine] %s -> sd:/%s\n", request->name, _rpxpath);
+        }
+        return MCP_LoadCustomFile(MOCHA_LOAD_TARGET_DEVICE_SD, _rpxpath, 0, 0, msg->ioctl.buffer_io, msg->ioctl.length_io,
+                                  request->pos, EndsWith(request->name, ".rpx"));
+    }
     if (curReplacement->relativeTo == PATH_RELATIVE_TO_ENVIRONMENT) {
         char *environmentPath = &((char *) 0x0511FF00)[19];
         snprintf(_rpxpath, sizeof(_rpxpath) - 1, "%s/%s", environmentPath, curReplacement->replacementPath); // Copy in environment path
@@ -420,10 +462,20 @@ bool hasHomebrewReplacementsEx(const RPXFileReplacements **list, uint32_t list_s
     for (uint32_t i = 0; i < list_size; i++) {
         const RPXFileReplacements *cur = list[i];
         if (cur != NULL && cur->type != REPLACEMENT_TYPE_INVALID) {
-            if (cur->type == REPLACEMENT_TYPE_HOMEBREW_RPX) {
+            // A WiiU USB Loader game also runs in the H&S host and needs the same memory/codegen boost.
+            if (cur->type == REPLACEMENT_TYPE_HOMEBREW_RPX || cur->type == REPLACEMENT_TYPE_USBLDR_GAME_CODE_DIR) {
                 return true;
             }
         }
+    }
+    return false;
+}
+
+static bool hasUsbldrGameReplacement() {
+    const RPXFileReplacements *tmpArray[TEMP_ARRAY_SIZE] = {};
+    uint32_t n                                           = getReplacementDataInSingleArray(tmpArray, TEMP_ARRAY_SIZE);
+    for (uint32_t i = 0; i < n; i++) {
+        if (tmpArray[i] && tmpArray[i]->type == REPLACEMENT_TYPE_USBLDR_GAME_CODE_DIR) return true;
     }
     return false;
 }
@@ -548,6 +600,36 @@ int _MCP_ReadCOSXml_patch(uint32_t u1, uint32_t u2, MCPPPrepareTitleInfo *xmlDat
         }
     }
 
+    // WiiU USB Loader: a game in the Daily Log host gets its own memory layout (permissions stay boosted).
+    if (gUsbldrCosValid && hasUsbldrGameReplacement() &&
+        (xmlData->titleId == 0x000500101004C000 || xmlData->titleId == 0x000500101004C100 || xmlData->titleId == 0x000500101004C200)) {
+// 0xFFFFFFFF: the game's cos.xml doesn't have the field, keep the host's value.
+#define USBLDR_SET(field, value) \
+    if ((value) != 0xFFFFFFFF) xmlData->field = (value)
+        USBLDR_SET(max_size, gUsbldrCos.max_size);
+        USBLDR_SET(avail_size, gUsbldrCos.avail_size);
+        USBLDR_SET(codegen_size, gUsbldrCos.codegen_size);
+        USBLDR_SET(codegen_core, gUsbldrCos.codegen_core);
+        USBLDR_SET(max_codesize, gUsbldrCos.max_codesize);
+        USBLDR_SET(overlay_arena, gUsbldrCos.overlay_arena);
+        USBLDR_SET(num_workarea_heap_blocks, gUsbldrCos.num_workarea_heap_blocks);
+        USBLDR_SET(num_codearea_heap_blocks, gUsbldrCos.num_codearea_heap_blocks);
+        USBLDR_SET(default_stack0_size, gUsbldrCos.default_stack_size[0]);
+        USBLDR_SET(default_stack1_size, gUsbldrCos.default_stack_size[1]);
+        USBLDR_SET(default_stack2_size, gUsbldrCos.default_stack_size[2]);
+        USBLDR_SET(default_redzone0_size, gUsbldrCos.default_redzone_size[0]);
+        USBLDR_SET(default_redzone1_size, gUsbldrCos.default_redzone_size[1]);
+        USBLDR_SET(default_redzone2_size, gUsbldrCos.default_redzone_size[2]);
+        USBLDR_SET(exception_stack0_size, gUsbldrCos.exception_stack_size[0]);
+        USBLDR_SET(exception_stack1_size, gUsbldrCos.exception_stack_size[1]);
+        USBLDR_SET(exception_stack2_size, gUsbldrCos.exception_stack_size[2]);
+        USBLDR_SET(sdkVersion, gUsbldrCos.sdk_version);
+#undef USBLDR_SET
+        DEBUG_FUNCTION_LINE("[usbloadiine] game cos: max_size %08lX codesize %08lX codegen %08lX/%08lX overlay %lu sdk %lu\n",
+                            xmlData->max_size, xmlData->max_codesize, xmlData->codegen_size, xmlData->codegen_core,
+                            xmlData->overlay_arena, xmlData->sdkVersion);
+    }
+
     // When the PPC Kernel reboots we replace the men.rpx to set up our PPC side again
     // for this the Wii U Menu temporarily gets replaced by our root.rpx and needs code gen access
     if (!gMemHookCompleted) {
@@ -586,6 +668,22 @@ void InitIOPShell() {
 
 /*  RPX replacement! Call this ioctl to replace the next loaded RPX with an arbitrary path.
     DO NOT RETURN 0, this affects the codepaths back in the IOSU code */
+// WiiU USB Loader: MCP's title-prepare routine sets sdkVersion (0x1244) from the host's app.xml *after* ReadCOSXml, so a
+// value set there is lost. This wraps the routine's last call (0x0501de6a, a copy into xmlData + 0x124C that runs on
+// every path) and sets the game's SDK version afterwards. The original call gets all four argument registers unchanged.
+int _MCP_PrepareTitleTail_patch(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
+    int (*const real_call)(uint32_t, uint32_t, uint32_t, uint32_t) = (void *) (0x05058ff8 + 1); // +1 for thumb
+    int res                                                       = real_call(a0, a1, a2, a3);
+
+    MCPPPrepareTitleInfo *xmlData = (MCPPPrepareTitleInfo *) (a0 - 0x124C);
+    if (gUsbldrCosValid && hasUsbldrGameReplacement() && gUsbldrCos.sdk_version != 0 && gUsbldrCos.sdk_version != 0xFFFFFFFF &&
+        (xmlData->titleId == 0x000500101004C000 || xmlData->titleId == 0x000500101004C100 || xmlData->titleId == 0x000500101004C200)) {
+        DEBUG_FUNCTION_LINE("[usbloadiine] sdkVersion %lu -> %lu (game's app.xml)\n", xmlData->sdkVersion, gUsbldrCos.sdk_version);
+        xmlData->sdkVersion = gUsbldrCos.sdk_version;
+    }
+    return res;
+}
+
 int _MCP_ioctl100_patch(ipcmessage *msg) {
     if (msg->ioctl.buffer_in && msg->ioctl.length_in >= 4) {
         int command = msg->ioctl.buffer_in[0];
@@ -708,7 +806,48 @@ int _MCP_ioctl100_patch(ipcmessage *msg) {
                 TCPSyslogEndThread();
                 break;
             }
+            case IPC_CUSTOM_USBLDR_SET_CODE_DIR: {
+                if (msg->ioctl.length_in < sizeof(USBLDRCodeDirInfo) + 4) {
+                    return 29;
+                }
+                USBLDRCodeDirInfo *info = (USBLDRCodeDirInfo *) &msg->ioctl.buffer_in[1];
+
+                RPXFileReplacements *newReplacement = svcAlloc(0xCAFF, sizeof(RPXFileReplacements));
+                if (newReplacement == NULL) {
+                    DEBUG_FUNCTION_LINE("[usbloadiine] Failed to allocate memory on heap\n");
+                    return 22;
+                }
+                memset(newReplacement, 0, sizeof(*newReplacement));
+                strncpy(newReplacement->replacementPath, info->codeDir, sizeof(newReplacement->replacementPath) - 1);
+                strncpy(newReplacement->replaceName, info->rpxName, sizeof(newReplacement->replaceName) - 1);
+                newReplacement->relativeTo = PATH_RELATIVE_TO_SD_ROOT;
+                newReplacement->type       = REPLACEMENT_TYPE_USBLDR_GAME_CODE_DIR;
+                // Survives the whole next app (its main RPX and all .rpl loads); removed when the app after it starts.
+                newReplacement->lifetime = REPLACEMENT_LIFETIME_DURING_RPX_REPLACEMENT;
+
+                gUsbldrCosValid = false;
+                if (msg->ioctl.length_in >= sizeof(USBLDRCodeDirInfo) + sizeof(USBLDRCosValues) + 4) {
+                    memcpy(&gUsbldrCos, (uint8_t *) info + sizeof(USBLDRCodeDirInfo), sizeof(gUsbldrCos));
+                    gUsbldrCosValid = gUsbldrCos.magic == USBLDR_COS_MAGIC && gUsbldrCos.max_size != 0 &&
+                                      gUsbldrCos.max_size != 0xFFFFFFFF;
+                }
+
+                if (!addDynamicReplacement(newReplacement)) {
+                    DEBUG_FUNCTION_LINE("[usbloadiine] addDynamicReplacement failed\n");
+                    svcFree(0xCAFF, newReplacement);
+                    return 22;
+                }
+                DEBUG_FUNCTION_LINE("[usbloadiine] Next H&S launch runs %s from sd:/%s\n", newReplacement->replaceName,
+                                    newReplacement->replacementPath);
+                return 0;
+            }
             case IPC_CUSTOM_GET_MOCHA_API_VERSION: {
+                static bool sMarkerLogged = false;
+                if (!sMarkerLogged) {
+                    sMarkerLogged = true;
+                    // Proves the self-built Mocha fork is the one running.
+                    DEBUG_FUNCTION_LINE("[usbloadiine] Mocha fork active (code dir command 0x%X)\n", IPC_CUSTOM_USBLDR_SET_CODE_DIR);
+                }
                 if (msg->ioctl.buffer_io && msg->ioctl.length_io >= 8) {
                     msg->ioctl.buffer_io[0] = 0xCAFEBABE;
                     msg->ioctl.buffer_io[1] = MOCHA_API_VERSION;

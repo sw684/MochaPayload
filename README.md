@@ -1,3 +1,33 @@
+# MochaPayload for WiiU USB Loader
+
+A fork of [wiiu-env/MochaPayload](https://github.com/wiiu-env/MochaPayload) with the IOS changes needed by
+[WiiU USB Loader](https://github.com/sw684/WiiU-USB-Loader), which runs Wii U games from a FAT32 USB drive on Aroma.
+Everything stock Mocha does still works; the changes only take effect when the WiiU USB Loader app asks for them.
+
+## Installation
+
+1. Download `MochaPayload-USBLoader-<version>.zip` from the [releases](https://github.com/sw684/MochaPayload/releases).
+2. Unzip it to the root of the SD card. This replaces `sd:/wiiu/environments/aroma/modules/setup/00_mocha.rpx`.
+3. Power the console fully off and on.
+
+The Aroma Updater puts stock Mocha back; copy this `00_mocha.rpx` again afterwards. See the
+[WiiU USB Loader README](https://github.com/sw684/WiiU-USB-Loader#installation) for the full setup.
+
+## Changes from upstream
+
+- A new IPC command (`0xE0`, `IPC_CUSTOM_USBLDR_SET_CODE_DIR`): the app sends the SD folder holding the game's
+  code, plus the game's `cos.xml` memory settings and `app.xml` SDK version.
+- `source/ios_mcp/source/mcp_loadfile.c`: on the next launch of Daily Log (the host app), MCP loads the `.rpx` and
+  `.rpl` files from that SD folder instead, and uses the game's memory settings (max size, code size, codegen
+  area, overlay arena).
+- `source/ios_kernel/source/instant_patches.c`, `ios_mcp_patches.c`, `mcp_loadfile_asm.s`: a hook after MCP
+  prepares the title, to set the game's SDK version over the host's.
+- `.github/workflows/build.yml`: builds every push; a `v*` tag publishes a release with the SD card zip.
+
+The original README follows.
+
+---
+
 [![CI-Release](https://github.com/wiiu-env/MochaPayload/actions/workflows/ci.yml/badge.svg)](https://github.com/wiiu-env/MochaPayload/actions/workflows/ci.yml)
 
 # MochaPayload - a simple custom firmware

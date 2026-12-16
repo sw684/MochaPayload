@@ -176,6 +176,8 @@ void instant_patches_setup(u32 stroopwafel) {
     *(volatile u32 *) mcp_text_phys(0x05025242) = THUMB_BL(0x05025242, MCP_ioctl100_patch);
 
     *(volatile u32 *) mcp_text_phys(0x0501dd78) = THUMB_BL(0x0501dd78, MCP_ReadCOSXml_patch);
+    // WiiU USB Loader: game sdkVersion, set after MCP fills it from the host app.xml
+    *(volatile u32 *) mcp_text_phys(0x0501de6a) = THUMB_BL(0x0501de6a, MCP_PrepareTitleTail_patch);
     *(volatile u32 *) mcp_text_phys(0x051105ce) = THUMB_BL(0x051105ce, MCP_ReadCOSXml_patch);
     *(volatile u32 *) mcp_text_phys(0x05029078) = THUMB_BL(0x05029078, Syslog_RouteOutputPatch);
     *(volatile u32 *) mcp_text_phys(0x05029040) = THUMB_BL(0x05029040, Syslog_FlushHistoryToOutputForUSB);

@@ -64,3 +64,13 @@ MassEffect3LaunchDetectedTrampoline:
     ldr r2, =0x05086914
     mov r3, #1
     bx lr
+
+.extern _MCP_PrepareTitleTail_patch
+.global MCP_PrepareTitleTail_patch
+MCP_PrepareTitleTail_patch:
+    .thumb
+    bx pc
+    nop
+    .arm
+    ldr r12, =_MCP_PrepareTitleTail_patch
+    bx r12

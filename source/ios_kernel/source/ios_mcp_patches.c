@@ -49,6 +49,7 @@ void mcp_run_patches(u32 ios_elf_start) {
     section_write_word(ios_elf_start, 0x05025242, THUMB_BL(0x05025242, MCP_ioctl100_patch));
 
     section_write_word(ios_elf_start, 0x0501dd78, THUMB_BL(0x0501dd78, MCP_ReadCOSXml_patch));
+    section_write_word(ios_elf_start, 0x0501de6a, THUMB_BL(0x0501de6a, MCP_PrepareTitleTail_patch)); // WiiU USB Loader
     section_write_word(ios_elf_start, 0x051105ce, THUMB_BL(0x051105ce, MCP_ReadCOSXml_patch));
 
     // make sure to unload aroma when not booting into mass effects 3
