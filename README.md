@@ -3,7 +3,7 @@
 > [!WARNING]
 > **Proof of concept.** The WiiU USB Loader changes in this fork are experimental and provided **as-is, without
 > warranty of any kind**, express or implied (see the [LICENSE](LICENSE)). Use them at your own risk, and keep
-> backups of your saves.
+> backups.
 >
 > **AI disclosure:** the WiiU USB Loader changes in this fork were written by an AI. The original MochaPayload code is by its authors
 > (see Credits below).
