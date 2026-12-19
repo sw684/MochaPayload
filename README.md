@@ -5,8 +5,7 @@
 > warranty of any kind**, express or implied (see the [LICENSE](LICENSE)). Use them at your own risk, and keep
 > backups of your saves.
 >
-> **AI disclosure:** the WiiU USB Loader changes in this fork were written by an AI (Anthropic's Claude), under the
-> direction of and tested by [@sw684](https://github.com/sw684). The original MochaPayload code is by its authors
+> **AI disclosure:** the WiiU USB Loader changes in this fork were written by an AI. The original MochaPayload code is by its authors
 > (see Credits below).
 
 A fork of [wiiu-env/MochaPayload](https://github.com/wiiu-env/MochaPayload) with the IOS changes needed by
