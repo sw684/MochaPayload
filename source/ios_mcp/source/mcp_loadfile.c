@@ -87,6 +87,27 @@ typedef struct __attribute((packed)) {
     uint32_t sdk_version; // from the game's app.xml: coreinit picks per-SDK behaviour (e.g. thread blocking at exit) from it
 } USBLDRCosValues;
 
+// WiiU USB Loader IPC command (ioctl 100): where the game's code files lie on the USB drive, so they are read straight
+// from it (FAT32, which IOSU can't mount there) instead of from a copy on the SD card. Sent before
+// IPC_CUSTOM_USBLDR_SET_CODE_DIR. Reply: USBLDR_MAP_MAGIC, then a checksum per file of the first sector of each of its
+// extents and its last sector, which the app compares with its own reads before it relies on the map.
+#define IPC_CUSTOM_USBLDR_SET_CODE_MAP 0xE1
+#define USBLDR_MAP_MAGIC   0x4D415031 // "MAP1"
+#define USBLDR_MAP_CODEDIR "@usb"     // as codeDir: use the map instead of a folder on the SD card
+typedef struct __attribute((packed)) {
+    uint32_t magic, sectorSize, fileCount, extentCount;
+    char device[16]; // "/dev/usb01"
+} USBLDRMapHeader; // then fileCount USBLDRMapFile, then extentCount USBLDRMapExtent
+typedef struct __attribute((packed)) {
+    char name[64];
+    uint32_t size, firstExtent, extentCount;
+} USBLDRMapFile;
+typedef struct __attribute((packed)) {
+    uint32_t fileOffset, sector, sectors; // fileOffset in bytes, sector from the start of the drive
+} USBLDRMapExtent;
+
+static USBLDRMapHeader *gUsbldrMap = NULL;
+
 static USBLDRCosValues gUsbldrCos;
 static bool gUsbldrCosValid = false;
 
@@ -239,6 +260,138 @@ MCP_LoadCustomFile(LoadTargetDevice target, char *path, uint32_t filesize, uint3
     return result;
 }
 
+static void usbldrMapFree() {
+    if (gUsbldrMap) svcFree(0xCAFF, gUsbldrMap);
+    gUsbldrMap = NULL;
+}
+
+static inline char lowerCase(char c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
+
+// FAT32 names don't distinguish upper and lower case.
+static const USBLDRMapFile *usbldrMapFind(const char *name) {
+    const USBLDRMapFile *f = (const USBLDRMapFile *) (gUsbldrMap + 1);
+    for (uint32_t i = 0; i < gUsbldrMap->fileCount; i++) {
+        uint32_t k = 0;
+        while (k < sizeof(f[i].name) && f[i].name[k] && lowerCase(f[i].name[k]) == lowerCase(name[k])) k++;
+        if (k < sizeof(f[i].name) && f[i].name[k] == 0 && name[k] == 0) return &f[i];
+    }
+    return NULL;
+}
+
+// Reads up to len bytes at pos (a multiple of the sector size; len too) with the drive already open. Whole sectors are
+// read, so bytes after the end of the file may be written to out, never past len. Returns the bytes of the file read.
+static int usbldrMapRead(int fsa, int dev, const USBLDRMapFile *f, uint32_t pos, uint8_t *out, uint32_t len) {
+    const USBLDRMapExtent *e = (const USBLDRMapExtent *) ((const USBLDRMapFile *) (gUsbldrMap + 1) + gUsbldrMap->fileCount) + f->firstExtent;
+    uint32_t ss              = gUsbldrMap->sectorSize;
+    if (pos >= f->size) return 0;
+    if ((pos | len) & (ss - 1)) return -1;
+    uint32_t want = f->size - pos < len ? f->size - pos : len;
+    uint32_t i    = 0;
+    for (uint32_t done = 0; done < want;) {
+        uint32_t sector = (pos + done) / ss;
+        while (i < f->extentCount && sector >= e[i].fileOffset / ss + e[i].sectors) i++;
+        if (i == f->extentCount || sector < e[i].fileOffset / ss) return -1;
+        uint32_t skip  = sector - e[i].fileOffset / ss;
+        uint32_t count = (want - done + ss - 1) / ss;
+        if (count > e[i].sectors - skip) count = e[i].sectors - skip;
+        if (count > 0x100000 / ss) count = 0x100000 / ss; // 1 MiB per USB request, like the app and plugin
+        int res = FSA_RawRead(fsa, out + done, ss, count, e[i].sector + skip, dev);
+        if (res < 0) return res;
+        done += count * ss;
+    }
+    return (int) want;
+}
+
+static int usbldrMapOpen(int *fsa) {
+    int dev = -1;
+    *fsa    = svcOpen("/dev/fsa", 0);
+    if (*fsa < 0) return -1;
+    if (FSA_RawOpen(*fsa, gUsbldrMap->device, &dev) < 0 || dev < 0) {
+        svcClose(*fsa);
+        return -1;
+    }
+    return dev;
+}
+
+static void usbldrMapClose(int fsa, int dev) {
+    FSA_RawClose(fsa, dev);
+    svcClose(fsa);
+}
+
+static uint32_t fnv(uint32_t h, const uint8_t *p, int n) {
+    while (n-- > 0) h = (h ^ *p++) * 0x01000193;
+    return h;
+}
+
+// Takes over the map in the request, checks it and fills in the reply.
+static int usbldrMapSet(ipcmessage *msg) {
+    usbldrMapFree();
+    uint32_t len = msg->ioctl.length_in - 4;
+    if (msg->ioctl.length_in < 4 + sizeof(USBLDRMapHeader) || len > 0x4000) return 29;
+    USBLDRMapHeader *h = svcAllocAlign(0xCAFF, len, 0x40);
+    if (!h) return 22;
+    memcpy(h, &msg->ioctl.buffer_in[1], len);
+    gUsbldrMap = h;
+    int res    = 29;
+    // Counts are checked one by one first, so the size sum can't overflow.
+    if (h->magic != USBLDR_MAP_MAGIC || (h->sectorSize != 512 && h->sectorSize != 1024 && h->sectorSize != 2048 && h->sectorSize != 4096) ||
+        h->fileCount == 0 || h->fileCount > 0x100 || h->extentCount > 0x1000 ||
+        sizeof(*h) + h->fileCount * sizeof(USBLDRMapFile) + h->extentCount * sizeof(USBLDRMapExtent) > len ||
+        !msg->ioctl.buffer_io || msg->ioctl.length_io < 4 + 4 * h->fileCount) {
+        usbldrMapFree();
+        return res;
+    }
+    h->device[sizeof(h->device) - 1] = 0;
+    const USBLDRMapFile *f           = (const USBLDRMapFile *) (h + 1);
+    const USBLDRMapExtent *e         = (const USBLDRMapExtent *) (f + h->fileCount);
+
+    int fsa = -1, dev = -1;
+    uint32_t ss  = h->sectorSize;
+    uint8_t *buf = svcAllocAlign(0xCAFF, 0x1000, 0x40);
+    res          = 22;
+    if (!buf || (dev = usbldrMapOpen(&fsa)) < 0) goto out;
+    for (uint32_t i = 0; i < h->fileCount; i++) {
+        if (f[i].size == 0 || f[i].extentCount > h->extentCount || f[i].firstExtent > h->extentCount - f[i].extentCount) goto out;
+        uint32_t sum = 0x811C9DC5;
+        for (uint32_t k = 0; k <= f[i].extentCount; k++) {
+            uint32_t pos = k < f[i].extentCount ? e[f[i].firstExtent + k].fileOffset : (f[i].size - 1) / ss * ss;
+            int n        = usbldrMapRead(fsa, dev, &f[i], pos, buf, ss);
+            if (n <= 0) goto out;
+            sum = fnv(sum, buf, n);
+        }
+        msg->ioctl.buffer_io[1 + i] = sum;
+    }
+    msg->ioctl.buffer_io[0] = USBLDR_MAP_MAGIC;
+    res                     = 0;
+out:
+    if (dev >= 0) usbldrMapClose(fsa, dev);
+    if (buf) svcFree(0xCAFF, buf);
+    DEBUG_FUNCTION_LINE("[usbloadiine] code map: %lu files, %s, result %d\n", h->fileCount, h->device, res);
+    if (res != 0) usbldrMapFree();
+    return res;
+}
+
+// One MCP_LoadFile request of a file in the map. Not in the map or an error: < 0, as if the file didn't exist.
+static int usbldrMapLoad(ipcmessage *msg, const char *name, uint32_t pos, bool isRPX) {
+    const USBLDRMapFile *f = gUsbldrMap ? usbldrMapFind(name) : NULL;
+    if (!f) return -1;
+    if (pos == 0) {
+        DEBUG_FUNCTION_LINE("[usbloadiine] %s from the USB drive, %lu bytes\n", name, f->size);
+    }
+    int fsa, dev = usbldrMapOpen(&fsa);
+    int res = -1;
+    if (dev >= 0) {
+        res = usbldrMapRead(fsa, dev, f, pos, (uint8_t *) msg->ioctl.buffer_io, msg->ioctl.length_io & ~(gUsbldrMap->sectorSize - 1));
+        usbldrMapClose(fsa, dev);
+    }
+    if (res < 0) {
+        DEBUG_FUNCTION_LINE("[usbloadiine] reading %s at %lu failed: %d\n", name, pos, res);
+    }
+    // like MCP_LoadCustomFile: less than 4 MiB means the whole file has been read
+    if (isRPX && res < 0x400000) RemoveByLifetime(REPLACEMENT_LIFETIME_ONE_RPX_LAUNCH);
+    return res;
+}
+
 int DoSDRedirectionByPath(ipcmessage *msg, MCPLoadFileRequest *request) {
     if (strlen(request->name) > 1 && request->name[0] == '~' && request->name[1] == '|') {
         // OSDynload_Acquire is cutting of the name right after the last '/'. This means "~/wiiu/libs/test.rpl" would simply become "test.rpl".
@@ -388,6 +541,9 @@ int DoReplacementByStruct(ipcmessage *msg, MCPLoadFileRequest *request, const RP
     LoadTargetDevice target = MOCHA_LOAD_TARGET_DEVICE_NONE;
     if (curReplacement->type == REPLACEMENT_TYPE_USBLDR_GAME_CODE_DIR) {
         const char *file = isCurrentHomebrewWrapperReplacement(request) ? curReplacement->replaceName : request->name;
+        if (strncmp(curReplacement->replacementPath, USBLDR_MAP_CODEDIR, sizeof(USBLDR_MAP_CODEDIR)) == 0) {
+            return usbldrMapLoad(msg, file, request->pos, EndsWith(request->name, ".rpx"));
+        }
         snprintf(_rpxpath, sizeof(_rpxpath) - 1, "%s/%s", curReplacement->replacementPath, file);
         if (request->pos == 0) {
             DEBUG_FUNCTION_LINE("[usbloadiine] %s -> sd:/%s\n", request->name, _rpxpath);
@@ -806,11 +962,17 @@ int _MCP_ioctl100_patch(ipcmessage *msg) {
                 TCPSyslogEndThread();
                 break;
             }
+            case IPC_CUSTOM_USBLDR_SET_CODE_MAP: {
+                return usbldrMapSet(msg);
+            }
             case IPC_CUSTOM_USBLDR_SET_CODE_DIR: {
                 if (msg->ioctl.length_in < sizeof(USBLDRCodeDirInfo) + 4) {
                     return 29;
                 }
                 USBLDRCodeDirInfo *info = (USBLDRCodeDirInfo *) &msg->ioctl.buffer_in[1];
+                if (strncmp(info->codeDir, USBLDR_MAP_CODEDIR, sizeof(USBLDR_MAP_CODEDIR)) != 0) {
+                    usbldrMapFree(); // this game's code is on the SD card
+                }
 
                 RPXFileReplacements *newReplacement = svcAlloc(0xCAFF, sizeof(RPXFileReplacements));
                 if (newReplacement == NULL) {

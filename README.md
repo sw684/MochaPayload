@@ -24,6 +24,8 @@ fully off and on. The Aroma Updater restores stock Mocha: copy this one back aft
 
 - New IPC command `0xE0` (`IPC_CUSTOM_USBLDR_SET_CODE_DIR`): the app sends the SD folder with the game's code and
   the game's memory settings (`cos.xml`) and SDK version (`app.xml`).
+- New IPC command `0xE1` (`IPC_CUSTOM_USBLDR_SET_CODE_MAP`): the app sends where the code files lie on the FAT32 USB
+  drive, and they are read straight from it instead of from the SD card.
 - `source/ios_mcp/source/mcp_loadfile.c`: on the next launch of Daily Log, MCP loads the game's `.rpx`/`.rpl` files
   from that folder and applies its memory settings.
 - `source/ios_kernel/source/instant_patches.c`, `ios_mcp_patches.c`, `mcp_loadfile_asm.s`: a hook that sets the

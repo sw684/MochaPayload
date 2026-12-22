@@ -19,6 +19,8 @@ Only additions; no upstream behaviour is removed. Search for `WiiU USB Loader` t
 - `source/ios_mcp/source/mcp_loadfile.c`: IPC command `0xE0` (ioctl 100). The app sends a code folder (relative to the SD root), the game's `.rpx` name and, optionally, the game's cos.xml memory values (magic `COS1`; `0xFFFFFFFF` means keep the host's value).
   - For the next app only, the host's main RPX (`safe.rpx`) is served as the game's `.rpx` from that folder, and the process's own `.rpl` files too (system `.rpl` files are found earlier and are not affected). The setting survives the whole next app and is cleared when the app after it starts.
   - The process gets the game's memory layout instead of the homebrew boost (DK Tropical Freeze and MK8 ran out of memory without it).
+- Same file: IPC command `0xE1`, sent before `0xE0`. A map of the code files on the FAT32 USB drive (device, sector size, files, runs of sectors; magic `MAP1`), so they're read with raw sector reads instead of from the SD card. IOSU can't mount that drive itself. The reply has a checksum per file, which the app compares with its own reads. `0xE0` with the folder `@usb` then uses the map; with any other folder the map is dropped. Raw reads work while the plugin has the drive open too.
+  - MCP's code space is nearly full: `link.ld` allows 0x9F00 bytes of `.text`.
 - `source/ios_mcp/source/mcp_loadfile_asm.s`, `source/ios_kernel/source/instant_patches.c`, `ios_mcp_patches.c`: MCP sets the SDK version from the host's app.xml after reading cos.xml, so a value set earlier is lost. A branch at `0x0501de6a` wraps the last call of that routine and sets the game's SDK version afterwards.
 - `.github/workflows/build.yml`: builds and releases `00_mocha.rpx` (replaces upstream's CI files).
 
